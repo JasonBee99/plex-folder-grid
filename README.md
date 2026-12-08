@@ -14,8 +14,8 @@ It only works in a desktop browser. It cannot change the Plex TV, phone or deskt
 
 1. Install the Tampermonkey browser extension. In Chrome, also switch on **Allow User Scripts**
    for Tampermonkey on the browser's extensions page.
-2. Open the Tampermonkey dashboard, press **+** (new script), replace everything in the editor
-   with the contents of `plex-folder-grid.user.js`, and save.
+2. Open https://raw.githubusercontent.com/JasonBee99/plex-folder-grid/main/plex-folder-grid.user.js
+   in the browser. Tampermonkey shows an install page: press **Install**.
 3. Reload Plex Web, open a library, and choose **Folders** from the view menu.
 
 ## How it works

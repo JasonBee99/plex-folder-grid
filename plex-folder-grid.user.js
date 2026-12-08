@@ -6,6 +6,9 @@
 // @match        https://app.plex.tv/*
 // @match        *://*/web/index.html*
 // @run-at       document-idle
+// @downloadURL  https://raw.githubusercontent.com/JasonBee99/plex-folder-grid/main/plex-folder-grid.user.js
+// @updateURL    https://raw.githubusercontent.com/JasonBee99/plex-folder-grid/main/plex-folder-grid.user.js
+// @homepageURL  https://github.com/JasonBee99/plex-folder-grid
 // @grant        none
 // ==/UserScript==
 
