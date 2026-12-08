@@ -1,0 +1,371 @@
+// ==UserScript==
+// @name         Plex Folder Grid
+// @namespace    plex-folder-grid
+// @version      0.1.0
+// @description  Adds a poster grid to the Folders view of a library in Plex Web.
+// @match        https://app.plex.tv/*
+// @match        *://*/web/index.html*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // Plex Web class names end in a build hash (ListRow-row-oh5MTV), so match on the stable prefix.
+  const SEL_LIST = '[class*="DirectoryListPageContent-listContainer"]';
+  const SEL_TOOLBAR = '[class*="DirectoryListToolbar-pageHeader"]';
+
+  const PREF_ON = 'pfg.enabled';
+  const PREF_SIZE = 'pfg.size';
+  const WIDE_TYPES = new Set(['episode', 'clip', 'photo']);
+  const SQUARE_TYPES = new Set(['artist', 'album', 'track']);
+
+  const state = {
+    enabled: localStorage.getItem(PREF_ON) !== '0',
+    size: Number(localStorage.getItem(PREF_SIZE)) || 150,
+    mountedFor: null, // "machineId/sectionId" the grid is currently showing
+    trail: [], // [{title, key}] from the library root to the open folder
+    loadId: 0,
+  };
+  const servers = new Map(); // machineId -> Promise<{base, token}>
+
+  // ---------- where are we ----------
+
+  function currentLibrary() {
+    const m = location.hash.match(/^#!\/media\/([^/]+)\/com\.plexapp\.plugins\.library\?(.*)$/);
+    if (!m) return null;
+    const source = new URLSearchParams(m[2]).get('source');
+    return source && /^\d+$/.test(source) ? { machineId: m[1], sectionId: source } : null;
+  }
+
+  // ---------- talking to the Plex server ----------
+
+  async function reachable(base, token) {
+    try {
+      const r = await fetch(`${base}/identity?X-Plex-Token=${encodeURIComponent(token)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(4000),
+      });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // Plex Web already loads posters straight from the server; reuse that address and token.
+  function serverFromPage() {
+    for (const img of document.querySelectorAll('img[src*="X-Plex-Token="]')) {
+      try {
+        const u = new URL(img.src);
+        const token = u.searchParams.get('X-Plex-Token');
+        if (token && u.pathname.startsWith('/photo/')) return { base: u.origin, token };
+      } catch { /* not a usable URL */ }
+    }
+    return null;
+  }
+
+  async function serverFromAccount(machineId) {
+    const accountToken = localStorage.getItem('myPlexAccessToken');
+    if (!accountToken) return null;
+    const r = await fetch('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1', {
+      headers: {
+        Accept: 'application/json',
+        'X-Plex-Token': accountToken,
+        'X-Plex-Client-Identifier': localStorage.getItem('clientID') || 'plex-folder-grid',
+      },
+    });
+    if (!r.ok) return null;
+    const device = (await r.json()).find((d) => d.clientIdentifier === machineId);
+    if (!device) return null;
+    const secure = location.protocol === 'https:';
+    const connections = (device.connections || [])
+      .filter((c) => !secure || c.protocol === 'https')
+      .sort((a, b) => Number(a.relay) - Number(b.relay) || Number(b.local) - Number(a.local));
+    for (const c of connections) {
+      if (await reachable(c.uri, device.accessToken)) return { base: c.uri, token: device.accessToken };
+    }
+    return null;
+  }
+
+  function getServer(machineId) {
+    if (!servers.has(machineId)) {
+      const p = (async () => {
+        const fromPage = serverFromPage();
+        if (fromPage && (await reachable(fromPage.base, fromPage.token))) return fromPage;
+        const fromAccount = await serverFromAccount(machineId);
+        if (fromAccount) return fromAccount;
+        throw new Error('Could not reach the Plex server.');
+      })();
+      p.catch(() => servers.delete(machineId));
+      servers.set(machineId, p);
+    }
+    return servers.get(machineId);
+  }
+
+  async function fetchFolder(server, key) {
+    const sep = key.includes('?') ? '&' : '?';
+    const r = await fetch(`${server.base}${key}${sep}X-Plex-Token=${encodeURIComponent(server.token)}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!r.ok) throw new Error(`Plex server answered ${r.status}.`);
+    return (await r.json()).MediaContainer.Metadata || [];
+  }
+
+  // First few entries only: enough to find a poster for a folder tile.
+  async function peekFolder(server, key) {
+    const sep = key.includes('?') ? '&' : '?';
+    const r = await fetch(
+      `${server.base}${key}${sep}X-Plex-Container-Start=0&X-Plex-Container-Size=6&X-Plex-Token=${encodeURIComponent(server.token)}`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (!r.ok) return [];
+    return ((await r.json()).MediaContainer.Metadata || []).slice(0, 6);
+  }
+
+  const folderArt = new Map(); // folder key -> Promise<thumb path or null>
+
+  // A folder has no artwork of its own, so borrow the poster of the first thing inside it
+  // (looking into the first subfolder when a folder only holds folders).
+  function findFolderArt(server, key, depth = 0) {
+    if (!folderArt.has(key)) {
+      folderArt.set(key, (async () => {
+        const items = await peekFolder(server, key);
+        const media = items.find((i) => !isFolder(i) && (i.grandparentThumb || i.parentThumb || i.thumb));
+        if (media) return media.grandparentThumb || media.parentThumb || media.thumb;
+        const sub = items.find(isFolder);
+        return sub && depth < 2 ? findFolderArt(server, sub.key, depth + 1) : null;
+      })().catch(() => null));
+    }
+    return folderArt.get(key);
+  }
+
+  function thumbUrl(server, thumb, wide) {
+    const size = wide ? 'width=480&height=270' : 'width=300&height=450';
+    return `${server.base}/photo/:/transcode?${size}&minSize=1&upscale=1&url=${encodeURIComponent(thumb)}&X-Plex-Token=${encodeURIComponent(server.token)}`;
+  }
+
+  // Only look up artwork for folder tiles that are actually scrolled into view.
+  const artObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      artObserver.unobserve(entry.target);
+      const { server, key } = entry.target.pfg;
+      findFolderArt(server, key).then((thumb) => {
+        if (!thumb || !entry.target.isConnected) return;
+        entry.target.classList.add('pfg-has-art');
+        entry.target.prepend(el('img', { loading: 'lazy', alt: '', src: thumbUrl(server, thumb, false) }));
+      });
+    }
+  }, { rootMargin: '300px' });
+
+  // ---------- drawing ----------
+
+  const CSS = `
+    #pfg-root { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 40px 40px; }
+    body.pfg-on ${SEL_LIST} { display: none !important; }
+    #pfg-crumbs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 16px; font-size: 14px; color: hsla(0,0%,100%,.6); }
+    #pfg-crumbs a { color: inherit; cursor: pointer; text-decoration: none; }
+    #pfg-crumbs a:hover, #pfg-crumbs .pfg-here { color: #fff; }
+    #pfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--pfg-size, 150px), 1fr)); gap: 24px 20px; }
+    .pfg-card { color: #fff; text-decoration: none; min-width: 0; cursor: pointer; }
+    .pfg-art { position: relative; border-radius: 4px; overflow: hidden; background: hsla(0,0%,100%,.08); aspect-ratio: var(--pfg-aspect, 2 / 3); box-shadow: 0 0 0 2px transparent; transition: box-shadow .1s; }
+    .pfg-card:hover .pfg-art, .pfg-card:focus-visible .pfg-art { box-shadow: 0 0 0 2px #e5a00d; }
+    .pfg-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .pfg-art svg { position: absolute; inset: 0; margin: auto; width: 45%; height: 45%; color: #e5a00d; opacity: .85; }
+    .pfg-art.pfg-has-art svg { inset: auto 6px 6px auto; margin: 0; width: 26px; height: 26px; opacity: 1; filter: drop-shadow(0 1px 3px rgba(0,0,0,.9)); }
+    .pfg-watched { position: absolute; top: 0; right: 0; padding: 2px 6px; background: rgba(0,0,0,.65); color: #e5a00d; font-size: 12px; border-bottom-left-radius: 4px; }
+    .pfg-title, .pfg-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+    .pfg-title { margin-top: 8px; font-weight: 600; }
+    .pfg-sub { color: hsla(0,0%,100%,.6); }
+    .pfg-note { padding: 40px 0; color: hsla(0,0%,100%,.6); font-size: 14px; }
+    #pfg-controls { display: flex; flex: none; align-items: center; gap: 12px; margin-left: auto; padding-right: 40px; white-space: nowrap; }
+    #pfg-controls button { background: none; border: 1px solid hsla(0,0%,100%,.3); border-radius: 4px; color: #fff; font: inherit; font-size: 13px; padding: 4px 10px; cursor: pointer; }
+    #pfg-controls button:hover { border-color: #e5a00d; color: #e5a00d; }
+    #pfg-controls input { width: 110px; accent-color: #e5a00d; }
+    body:not(.pfg-on) #pfg-controls input { display: none; }
+    /* Plex's own folder menu and item count describe the hidden list, not the grid. */
+    body.pfg-on ${SEL_TOOLBAR} > :not(#pfg-controls) { visibility: hidden; }
+    #pfg-count { margin-left: auto; }
+  `;
+
+  const FOLDER_ICON =
+    '<svg viewBox="0 0 48 48" fill="currentColor" aria-hidden="true"><path d="M6 10a3 3 0 0 1 3-3h10.2a3 3 0 0 1 2.1.9L24.5 11H39a3 3 0 0 1 3 3v22a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3V10Z"/></svg>';
+
+  function el(tag, props, children) {
+    const node = Object.assign(document.createElement(tag), props || {});
+    for (const child of children || []) node.append(child);
+    return node;
+  }
+
+  function isFolder(item) {
+    return !item.ratingKey && typeof item.key === 'string' && item.key.includes('/folder');
+  }
+
+  function subtitle(item) {
+    if (item.type === 'episode') {
+      const code = item.parentIndex != null && item.index != null ? `S${item.parentIndex} · E${item.index}` : '';
+      return [item.grandparentTitle, code].filter(Boolean).join(' · ');
+    }
+    if (item.type === 'track' || item.type === 'album') return item.parentTitle || item.grandparentTitle || '';
+    return item.year ? String(item.year) : '';
+  }
+
+  function card(item, lib, server) {
+    if (isFolder(item)) {
+      const folderTile = el('div', { className: 'pfg-art', innerHTML: FOLDER_ICON });
+      folderTile.pfg = { server, key: item.key };
+      artObserver.observe(folderTile);
+      const a = el('a', { className: 'pfg-card', title: item.title, tabIndex: 0 }, [
+        folderTile,
+        el('div', { className: 'pfg-title', textContent: item.title }),
+        el('div', { className: 'pfg-sub', textContent: 'Folder' }),
+      ]);
+      const open = () => openFolder([...state.trail, { title: item.title, key: item.key }]);
+      a.addEventListener('click', open);
+      a.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+      return a;
+    }
+    const art = el('div', { className: 'pfg-art' });
+    const thumb = item.thumb || item.parentThumb || item.grandparentThumb;
+    if (thumb) {
+      art.append(el('img', { loading: 'lazy', alt: '', src: thumbUrl(server, thumb, WIDE_TYPES.has(item.type)) }));
+    }
+    if (item.viewCount > 0) art.append(el('span', { className: 'pfg-watched', textContent: '✓', title: 'Watched' }));
+    return el('a', {
+      className: 'pfg-card',
+      title: item.title,
+      href: `#!/server/${lib.machineId}/details?key=${encodeURIComponent(`/library/metadata/${item.ratingKey}`)}`,
+    }, [
+      art,
+      el('div', { className: 'pfg-title', textContent: item.title }),
+      el('div', { className: 'pfg-sub', textContent: subtitle(item) }),
+    ]);
+  }
+
+  function drawCrumbs(lib) {
+    const crumbs = document.getElementById('pfg-crumbs');
+    if (!crumbs) return;
+    crumbs.replaceChildren();
+    const steps = [{ title: 'All folders', key: null }, ...state.trail];
+    steps.forEach((step, i) => {
+      if (i) crumbs.append('›');
+      const last = i === steps.length - 1;
+      const a = el('a', { textContent: step.title, className: last ? 'pfg-here' : '' });
+      if (!last) a.addEventListener('click', () => openFolder(state.trail.slice(0, i)));
+      crumbs.append(a);
+    });
+    crumbs.append(el('span', { id: 'pfg-count' }));
+    localStorage.setItem(`pfg.trail.${lib.machineId}.${lib.sectionId}`, JSON.stringify(state.trail));
+  }
+
+  async function openFolder(trail, scrollTo = 0) {
+    const lib = currentLibrary();
+    const grid = document.getElementById('pfg-grid');
+    if (!lib || !grid) return;
+    state.trail = trail;
+    drawCrumbs(lib);
+    const loadId = ++state.loadId;
+    grid.replaceChildren(el('div', { className: 'pfg-note', textContent: 'Loading…' }));
+    try {
+      const server = await getServer(lib.machineId);
+      const key = trail.length ? trail[trail.length - 1].key : `/library/sections/${lib.sectionId}/folder`;
+      const items = await fetchFolder(server, key);
+      if (loadId !== state.loadId) return; // a newer folder was opened meanwhile
+      const firstMedia = items.find((i) => !isFolder(i));
+      const type = firstMedia && firstMedia.type;
+      grid.style.setProperty('--pfg-aspect', WIDE_TYPES.has(type) ? '16 / 9' : SQUARE_TYPES.has(type) ? '1 / 1' : '2 / 3');
+      grid.replaceChildren(...(items.length
+        ? items.map((item) => card(item, lib, server))
+        : [el('div', { className: 'pfg-note', textContent: 'This folder is empty.' })]));
+      const count = document.getElementById('pfg-count');
+      if (count) count.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
+      document.getElementById('pfg-root').scrollTop = scrollTo;
+    } catch (err) {
+      if (loadId !== state.loadId) return;
+      grid.replaceChildren(el('div', { className: 'pfg-note', textContent: `Folder grid could not load: ${err.message} Switch to List to use the normal Plex view.` }));
+    }
+  }
+
+  // ---------- mounting into the page ----------
+
+  function applySize() {
+    const root = document.getElementById('pfg-root');
+    if (root) root.style.setProperty('--pfg-size', `${state.size}px`);
+  }
+
+  function ensureControls() {
+    const toolbar = document.querySelector(SEL_TOOLBAR);
+    if (!toolbar || document.getElementById('pfg-controls')) return;
+    const toggle = el('button', { type: 'button' });
+    const label = () => { toggle.textContent = state.enabled ? 'List view' : 'Grid view'; };
+    label();
+    toggle.addEventListener('click', () => {
+      state.enabled = !state.enabled;
+      localStorage.setItem(PREF_ON, state.enabled ? '1' : '0');
+      label();
+      sync();
+    });
+    const slider = el('input', { type: 'range', min: 100, max: 260, step: 10, value: state.size, title: 'Poster size' });
+    slider.addEventListener('input', () => {
+      state.size = Number(slider.value);
+      localStorage.setItem(PREF_SIZE, String(state.size));
+      applySize();
+    });
+    toolbar.append(el('div', { id: 'pfg-controls' }, [slider, toggle]));
+  }
+
+  function unmount() {
+    document.body.classList.remove('pfg-on');
+    const root = document.getElementById('pfg-root');
+    if (root) root.remove();
+    state.mountedFor = null;
+  }
+
+  function sync() {
+    const lib = currentLibrary();
+    const list = document.querySelector(SEL_LIST);
+    if (!lib || !list) {
+      unmount();
+      return;
+    }
+    ensureControls();
+    if (!state.enabled) {
+      unmount();
+      return;
+    }
+    const id = `${lib.machineId}/${lib.sectionId}`;
+    if (state.mountedFor === id && document.getElementById('pfg-root')) return;
+    unmount();
+    document.body.classList.add('pfg-on');
+    const root = el('div', { id: 'pfg-root' }, [el('div', { id: 'pfg-crumbs' }), el('div', { id: 'pfg-grid' })]);
+    // Remember how far down the grid was, so coming back from a details page lands in the same spot.
+    const scrollKey = `pfg.scroll.${lib.machineId}.${lib.sectionId}`;
+    root.addEventListener('scroll', () => {
+      sessionStorage.setItem(scrollKey, JSON.stringify({ depth: state.trail.length, top: root.scrollTop }));
+    }, { passive: true });
+    list.after(root);
+    applySize();
+    state.mountedFor = id;
+    let trail = [];
+    try {
+      trail = JSON.parse(localStorage.getItem(`pfg.trail.${lib.machineId}.${lib.sectionId}`)) || [];
+    } catch { /* start at the root */ }
+    let scroll = null;
+    try {
+      scroll = JSON.parse(sessionStorage.getItem(scrollKey));
+    } catch { /* start at the top */ }
+    openFolder(trail, scroll && scroll.depth === trail.length ? scroll.top : 0);
+  }
+
+  document.head.append(el('style', { textContent: CSS }));
+  let queued = false;
+  const queueSync = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; sync(); });
+  };
+  new MutationObserver(queueSync).observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('hashchange', queueSync);
+  sync();
+})();
