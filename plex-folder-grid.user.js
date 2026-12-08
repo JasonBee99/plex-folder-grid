@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Plex Folder Grid
 // @namespace    plex-folder-grid
-// @version      0.1.0
+// @version      0.2.0
 // @description  Adds a poster grid to the Folders view of a library in Plex Web.
 // @match        https://app.plex.tv/*
 // @match        *://*/web/index.html*
@@ -115,49 +115,77 @@
     return (await r.json()).MediaContainer.Metadata || [];
   }
 
-  // First few entries only: enough to find a poster for a folder tile.
-  async function peekFolder(server, key) {
+  // First few entries of a folder: enough to find posters for its tile.
+  async function peekFolder(server, key, size) {
     const sep = key.includes('?') ? '&' : '?';
     const r = await fetch(
-      `${server.base}${key}${sep}X-Plex-Container-Start=0&X-Plex-Container-Size=6&X-Plex-Token=${encodeURIComponent(server.token)}`,
+      `${server.base}${key}${sep}X-Plex-Container-Start=0&X-Plex-Container-Size=${size}&X-Plex-Token=${encodeURIComponent(server.token)}`,
       { headers: { Accept: 'application/json' } },
     );
-    if (!r.ok) return [];
-    return ((await r.json()).MediaContainer.Metadata || []).slice(0, 6);
+    if (!r.ok) return { items: [], total: null };
+    const mc = (await r.json()).MediaContainer;
+    return { items: (mc.Metadata || []).slice(0, size), total: mc.totalSize ?? null };
   }
 
-  const folderArt = new Map(); // folder key -> Promise<thumb path or null>
+  function posterOf(item) {
+    return item.grandparentThumb || item.parentThumb || item.thumb || null;
+  }
 
-  // A folder has no artwork of its own, so borrow the poster of the first thing inside it
-  // (looking into the first subfolder when a folder only holds folders).
-  function findFolderArt(server, key, depth = 0) {
-    if (!folderArt.has(key)) {
-      folderArt.set(key, (async () => {
-        const items = await peekFolder(server, key);
-        const media = items.find((i) => !isFolder(i) && (i.grandparentThumb || i.parentThumb || i.thumb));
-        if (media) return media.grandparentThumb || media.parentThumb || media.thumb;
+  const firstPosters = new Map(); // folder key -> Promise<thumb path or null>
+
+  // One poster standing for a subfolder: the first thing inside it, looking a couple of levels down.
+  function firstPoster(server, key, depth = 0) {
+    if (!firstPosters.has(key)) {
+      firstPosters.set(key, (async () => {
+        const { items } = await peekFolder(server, key, 6);
+        const media = items.find((i) => !isFolder(i) && posterOf(i));
+        if (media) return posterOf(media);
         const sub = items.find(isFolder);
-        return sub && depth < 2 ? findFolderArt(server, sub.key, depth + 1) : null;
+        return sub && depth < 2 ? firstPoster(server, sub.key, depth + 1) : null;
       })().catch(() => null));
     }
-    return folderArt.get(key);
+    return firstPosters.get(key);
   }
 
-  function thumbUrl(server, thumb, wide) {
-    const size = wide ? 'width=480&height=270' : 'width=300&height=450';
+  const folderPreviews = new Map(); // folder key -> Promise<{thumbs, total}>
+
+  // A folder has no artwork of its own, so its tile shows up to nine different posters from inside it.
+  function folderPreview(server, key) {
+    if (!folderPreviews.has(key)) {
+      folderPreviews.set(key, (async () => {
+        const { items, total } = await peekFolder(server, key, 14);
+        const found = await Promise.all(items.map((i) => (isFolder(i) ? firstPoster(server, i.key) : posterOf(i))));
+        return { thumbs: [...new Set(found.filter(Boolean))].slice(0, 9), total };
+      })().catch(() => ({ thumbs: [], total: null })));
+    }
+    return folderPreviews.get(key);
+  }
+
+  function thumbUrl(server, thumb, wide, small) {
+    const size = wide ? 'width=480&height=270' : small ? 'width=150&height=225' : 'width=300&height=450';
     return `${server.base}/photo/:/transcode?${size}&minSize=1&upscale=1&url=${encodeURIComponent(thumb)}&X-Plex-Token=${encodeURIComponent(server.token)}`;
   }
 
-  // Only look up artwork for folder tiles that are actually scrolled into view.
+  // Only look inside folders whose tiles are actually scrolled into view.
   const artObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       artObserver.unobserve(entry.target);
-      const { server, key } = entry.target.pfg;
-      findFolderArt(server, key).then((thumb) => {
-        if (!thumb || !entry.target.isConnected) return;
-        entry.target.classList.add('pfg-has-art');
-        entry.target.prepend(el('img', { loading: 'lazy', alt: '', src: thumbUrl(server, thumb, false) }));
+      const tile = entry.target;
+      const { server, key, label } = tile.pfg;
+      folderPreview(server, key).then(({ thumbs, total }) => {
+        if (!tile.isConnected) return;
+        if (total != null) label.textContent = `Folder · ${total} ${total === 1 ? 'item' : 'items'}`;
+        if (!thumbs.length) return;
+        // 9 or more posters fill a 3x3 block, 2 to 8 a 2x2 block, a single one the whole tile.
+        const side = thumbs.length >= 9 ? 3 : thumbs.length >= 2 ? 2 : 1;
+        const collage = el('div', { className: 'pfg-collage' });
+        collage.style.setProperty('--pfg-side', side);
+        for (const thumb of thumbs.slice(0, side * side)) {
+          collage.append(el('img', { loading: 'lazy', alt: '', src: thumbUrl(server, thumb, false, side > 1) }));
+        }
+        tile.classList.add('pfg-has-art');
+        tile.prepend(collage);
       });
     }
   }, { rootMargin: '300px' });
@@ -176,7 +204,8 @@
     .pfg-card:hover .pfg-art, .pfg-card:focus-visible .pfg-art { box-shadow: 0 0 0 2px #e5a00d; }
     .pfg-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .pfg-art svg { position: absolute; inset: 0; margin: auto; width: 45%; height: 45%; color: #e5a00d; opacity: .85; }
-    .pfg-art.pfg-has-art svg { inset: auto 6px 6px auto; margin: 0; width: 26px; height: 26px; opacity: 1; filter: drop-shadow(0 1px 3px rgba(0,0,0,.9)); }
+    .pfg-art.pfg-has-art svg { inset: auto 6px 6px auto; margin: 0; width: 34px; height: 34px; padding: 6px; box-sizing: border-box; border-radius: 50%; background: rgba(0,0,0,.8); opacity: 1; }
+    .pfg-collage { position: absolute; inset: 0; display: grid; gap: 2px; grid-template: repeat(var(--pfg-side), minmax(0, 1fr)) / repeat(var(--pfg-side), minmax(0, 1fr)); }
     .pfg-watched { position: absolute; top: 0; right: 0; padding: 2px 6px; background: rgba(0,0,0,.65); color: #e5a00d; font-size: 12px; border-bottom-left-radius: 4px; }
     .pfg-title, .pfg-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
     .pfg-title { margin-top: 8px; font-weight: 600; }
@@ -217,12 +246,13 @@
   function card(item, lib, server) {
     if (isFolder(item)) {
       const folderTile = el('div', { className: 'pfg-art', innerHTML: FOLDER_ICON });
-      folderTile.pfg = { server, key: item.key };
+      const label = el('div', { className: 'pfg-sub', textContent: 'Folder' });
+      folderTile.pfg = { server, key: item.key, label };
       artObserver.observe(folderTile);
       const a = el('a', { className: 'pfg-card', title: item.title, tabIndex: 0 }, [
         folderTile,
         el('div', { className: 'pfg-title', textContent: item.title }),
-        el('div', { className: 'pfg-sub', textContent: 'Folder' }),
+        label,
       ]);
       const open = () => openFolder([...state.trail, { title: item.title, key: item.key }]);
       a.addEventListener('click', open);
